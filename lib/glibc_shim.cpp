@@ -1387,6 +1387,9 @@ namespace {
     }
 
     static int sh_pthread_cond_clockwait(pthread_cond_t* condition, pthread_mutex_t* mutex, clockid_t clock, const struct timespec* deadline) {
+        if (!deadline) {
+            return pthread_cond_wait(condition, mutex);
+        }
         auto real = convertDeadline(clock, deadline);
 
         return pthread_cond_timedwait(condition, mutex, &real);
@@ -1396,6 +1399,9 @@ namespace {
         if (!mutex) {
             return EINVAL;
         }
+        if (!deadline) {
+            return pthread_mutex_lock(mutex);
+        }
 
         auto real = convertDeadline(clock, deadline);
 
@@ -1403,12 +1409,18 @@ namespace {
     }
 
     static int sh_pthread_clockjoin_np(pthread_t thread, void** value, clockid_t clock, const struct timespec* deadline) {
+        if (!deadline) {
+            return pthread_join(thread, value);
+        }
         auto real = convertDeadline(clock, deadline);
 
         return pthread_timedjoin_np(thread, value, &real);
     }
 
     static int sh_sem_clockwait(sem_t* semaphore, clockid_t clock, const struct timespec* deadline) {
+        if (!deadline) {
+            return sem_wait(semaphore);
+        }
         auto real = convertDeadline(clock, deadline);
 
         return sem_timedwait(semaphore, &real);
