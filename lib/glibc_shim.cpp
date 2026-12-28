@@ -10,7 +10,6 @@
 #include "elf_loader.h"
 #include "fts.h"
 #include "glibc_stubs.h"
-#include "hash.h"
 #include "musl_tls.h"
 #include "thread_tls.h"
 
@@ -79,6 +78,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 using namespace dyn;
 
@@ -113,14 +113,14 @@ extern "C" void soloSetcontext(void* context);
 extern "C" int soloSwapcontext(void* saved, void* target);
 extern "C" void soloStartContext();
 
-#define SH_FUNCTION(name, version, function) {name, version, (void*)(uintptr_t)(function)}
+#define SH_FUNCTION(name, version, function) {std::string_view(name, sizeof(name) - 1), std::string_view(version, sizeof(version) - 1), (void*)(uintptr_t)(function)}
 
-#define SH_OBJECT(name, version, object) {name, version, (void*)(uintptr_t)(&(object))}
+#define SH_OBJECT(name, version, object) {std::string_view(name, sizeof(name) - 1), std::string_view(version, sizeof(version) - 1), (void*)(uintptr_t)(&(object))}
 
 namespace {
     struct GlibcSymbol {
-        const char* name;
-        const char* version;
+        std::string_view name;
+        std::string_view version;
         void* address;
     };
 
@@ -4320,21 +4320,46 @@ namespace {
         return at_quick_exit(function);
     }
 
-    struct GlibcSymbolKey {
+    struct GlibcProvider {
         std::string_view name;
         std::string_view version;
-
-        bool operator==(const GlibcSymbolKey&) const noexcept;
+        void* address;
     };
 
-    struct GlibcSymbolKeyHash {
-        size_t operator()(const GlibcSymbolKey& key) const noexcept;
+    struct GlibcNameProvider {
+        std::string_view name;
+        void* address;
     };
 
     struct GlibcProviders {
-        std::unordered_map<GlibcSymbolKey, void*, GlibcSymbolKeyHash> byVersion;
-        std::unordered_map<std::string_view, void*> byName;
+        std::vector<GlibcProvider> byVersion;
+        std::vector<GlibcNameProvider> byName;
     };
+
+    static void* findVersionProvider(const GlibcProviders& providers, std::string_view name, std::string_view version) noexcept {
+        auto entry = std::lower_bound(providers.byVersion.begin(), providers.byVersion.end(), std::pair{name, version}, [](const GlibcProvider& provider, const std::pair<std::string_view, std::string_view>& key) {
+            if (provider.name != key.first) {
+                return provider.name < key.first;
+            }
+            return provider.version < key.second;
+        });
+
+        if (entry == providers.byVersion.end() || entry->name != name || entry->version != version) {
+            return nullptr;
+        }
+        return entry->address;
+    }
+
+    static void* findNameProvider(const GlibcProviders& providers, std::string_view name) noexcept {
+        auto entry = std::lower_bound(providers.byName.begin(), providers.byName.end(), name, [](const GlibcNameProvider& provider, const std::string_view& value) {
+            return provider.name < value;
+        });
+
+        if (entry == providers.byName.end() || entry->name != name) {
+            return nullptr;
+        }
+        return entry->address;
+    }
 
     struct GlibcHandle;
 
@@ -6518,15 +6543,6 @@ namespace {
     };
 }
 
-bool GlibcSymbolKey::operator==(const GlibcSymbolKey&) const noexcept = default;
-
-size_t GlibcSymbolKeyHash::operator()(const GlibcSymbolKey& key) const noexcept {
-    auto name = std::hash<std::string_view>()(key.name);
-    auto version = std::hash<std::string_view>()(key.version);
-
-    return splitMix64(name ^ version);
-}
-
 GlibcAdapter::GlibcAdapter()
     : libcSingleThreaded_(0)
     , tolowerPointer_(tolowerTable_ + 128)
@@ -6577,16 +6593,45 @@ GlibcAdapter::GlibcAdapter()
         // CXXABI families of libgcc and libstdc++) keep the hand-written
         // versions, including the architecture-specific frame aliases above.
         auto versions = glibcSymbolVersions(symbol.name);
+        auto listed = std::any_of(versions.begin(), versions.end(), [&](const GlibcStub& stub) {
+            return stub.version == symbol.version;
+        });
 
-        if (versions.empty() || std::find(versions.begin(), versions.end(), symbol.version) != versions.end()) {
-            providers_.byVersion.emplace(GlibcSymbolKey{symbol.name, symbol.version}, symbol.address);
+        if (versions.empty() || listed) {
+            providers_.byVersion.push_back({symbol.name, symbol.version, symbol.address});
         } else {
-            for (auto version : versions) {
-                providers_.byVersion.emplace(GlibcSymbolKey{symbol.name, version}, symbol.address);
+            for (const auto& stub : versions) {
+                providers_.byVersion.push_back({symbol.name, stub.version, symbol.address});
             }
         }
-        providers_.byName.emplace(symbol.name, symbol.address);
+        providers_.byName.push_back({symbol.name, symbol.address});
     }
+    // Stable sorts keep the first sh_glibc_symbols entry of a repeated key.
+    std::stable_sort(providers_.byVersion.begin(), providers_.byVersion.end(), [](const GlibcProvider& left, const GlibcProvider& right) {
+        if (left.name != right.name) {
+            return left.name < right.name;
+        }
+        return left.version < right.version;
+    });
+    size_t kept = 0;
+    for (size_t index = 0; index < providers_.byVersion.size(); ++index) {
+        if (kept && providers_.byVersion[kept - 1].name == providers_.byVersion[index].name && providers_.byVersion[kept - 1].version == providers_.byVersion[index].version) {
+            continue;
+        }
+        providers_.byVersion[kept++] = providers_.byVersion[index];
+    }
+    providers_.byVersion.resize(kept);
+    std::stable_sort(providers_.byName.begin(), providers_.byName.end(), [](const GlibcNameProvider& left, const GlibcNameProvider& right) {
+        return left.name < right.name;
+    });
+    kept = 0;
+    for (size_t index = 0; index < providers_.byName.size(); ++index) {
+        if (kept && providers_.byName[kept - 1].name == providers_.byName[index].name) {
+            continue;
+        }
+        providers_.byName[kept++] = providers_.byName[index];
+    }
+    providers_.byName.resize(kept);
 
     static constexpr std::string_view overrideNames[] = {
         "__cxa_atexit",
@@ -6781,7 +6826,7 @@ void* GlibcAdapter::libcSingleThreaded() {
 }
 
 bool GlibcAdapter::hasSymbolVersion(std::string_view name, std::string_view version) const {
-    return providers_.byVersion.contains({name, version}) || hasGlibcStub(name, version);
+    return findVersionProvider(providers_, name, version) != nullptr || hasGlibcStub(name, version);
 }
 
 void* GlibcAdapter::findOverride(std::string_view name, std::string_view version) const {
@@ -6792,9 +6837,7 @@ void* GlibcAdapter::findOverride(std::string_view name, std::string_view version
         return nullptr;
     }
 
-    auto provider = providers_.byName.find(name);
-
-    return provider == providers_.byName.end() ? nullptr : provider->second;
+    return findNameProvider(providers_, name);
 }
 
 void* GlibcAdapter::findFallback(std::string_view name, std::string_view version) const {
@@ -6804,14 +6847,10 @@ void* GlibcAdapter::findFallback(std::string_view name, std::string_view version
         return version.empty() || version == "GLIBC_PRIVATE" ? &errno : nullptr;
     }
     if (version.empty()) {
-        auto provider = providers_.byName.find(name);
-
-        return provider == providers_.byName.end() ? nullptr : provider->second;
+        return findNameProvider(providers_, name);
     }
-
-    auto provider = providers_.byVersion.find({name, version});
-    if (provider != providers_.byVersion.end()) {
-        return provider->second;
+    if (auto* address = findVersionProvider(providers_, name, version)) {
+        return address;
     }
 
     return resolveGlibcStub(name, version);

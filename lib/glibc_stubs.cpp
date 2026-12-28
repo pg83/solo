@@ -1,30 +1,22 @@
 #include "glibc_stubs.h"
 
 #include "elf_loader.h"
-
-#include "hash.h"
 #include "thread_tls.h"
 
 #include <fcntl.h>
 #include <stdio.h>
-#include <unistd.h>
+#include <utility>
+#include <iterator>
 #include <stddef.h>
 #include <stdlib.h>
+#include <unistd.h>
+#include <algorithm>
 #include <sys/mman.h>
 #include <string_view>
-#include <unordered_map>
 
 using namespace dyn;
 
 namespace {
-    struct GlibcStub {
-        const char* name;
-        const char* version;
-        void* address;
-        void* (*addressFunction)() noexcept;
-        size_t objectSize;
-    };
-
     [[noreturn]] static void abortStub(const char* name, const char* version) noexcept {
         fprintf(stderr, "glibc bridge: called unimplemented ABI %s@%s\n", name, version);
         // A guest init's stderr is usually /dev/null; a fatal bridge gap
@@ -53,93 +45,54 @@ namespace {
 
 #include "glibc_symbols.json.h"
 
-    struct Key {
-        std::string_view name;
-        std::string_view version;
-
-        bool operator==(const Key&) const noexcept;
-    };
-
-    struct KeyHash {
-        size_t operator()(const Key& key) const noexcept;
-    };
-
-    struct Provider {
-        void* address;
-        void* (*addressFunction)() noexcept;
-        bool inaccessible;
-    };
-
-    static const auto& providers() {
-        using Providers = std::unordered_map<Key, Provider, KeyHash>;
-
-        static const auto* result = [] {
-            auto* value = new Providers();
-
-            value->reserve(sizeof(glibcStubTable) / sizeof(glibcStubTable[0]));
-
-            for (const auto& stub : glibcStubTable) {
-                Provider provider{stub.address, stub.addressFunction, false};
-
-                if (stub.objectSize) {
-                    provider.address = inaccessibleObject(stub.objectSize);
-                    provider.inaccessible = true;
-                }
-                value->emplace(Key{stub.name, stub.version}, provider);
-            }
-
-            return value;
-        }();
-
-        return *result;
-    }
-
     static void report(const std::string_view& name, const std::string_view& version) noexcept {
         if (debugFlag("stubs")) {
             fprintf(stderr, "glibc bridge: resolved fallback %.*s@%.*s\n", static_cast<int>(name.size()), name.data(), static_cast<int>(version.size()), version.data());
         }
     }
-}
 
-bool Key::operator==(const Key&) const noexcept = default;
+    static const GlibcStub* findGlibcStub(const std::string_view& name, const std::string_view& version) noexcept {
+        auto entry = std::lower_bound(std::begin(glibcStubTable), std::end(glibcStubTable), std::pair{name, version}, [](const GlibcStub& stub, const std::pair<std::string_view, std::string_view>& key) {
+            if (stub.name != key.first) {
+                return stub.name < key.first;
+            }
+            return stub.version < key.second;
+        });
 
-size_t KeyHash::operator()(const Key& key) const noexcept {
-    auto name = std::hash<std::string_view>()(key.name);
-    auto version = std::hash<std::string_view>()(key.version);
-
-    return splitMix64(name ^ version);
+        if (entry == std::end(glibcStubTable) || entry->name != name || entry->version != version) {
+            return nullptr;
+        }
+        return entry;
+    }
 }
 
 bool dyn::hasGlibcStub(std::string_view name, std::string_view version) {
-    return providers().contains({name, version});
+    return findGlibcStub(name, version) != nullptr;
 }
 
-std::vector<std::string_view> dyn::glibcSymbolVersions(std::string_view name) {
-    std::vector<std::string_view> versions;
-
-    for (const auto& stub : glibcStubTable) {
-        if (name == std::string_view(stub.name)) {
-            versions.push_back(stub.version);
-        }
+std::span<const GlibcStub> dyn::glibcSymbolVersions(std::string_view name) {
+    auto first = std::lower_bound(std::begin(glibcStubTable), std::end(glibcStubTable), name, [](const GlibcStub& stub, const std::string_view& value) {
+        return stub.name < value;
+    });
+    auto last = first;
+    while (last != std::end(glibcStubTable) && last->name == name) {
+        ++last;
     }
-
-    return versions;
+    return {first, last};
 }
 
 void* dyn::resolveGlibcStub(std::string_view name, std::string_view version) {
-    const auto& items = providers();
-
-    if (auto item = items.find({name, version}); item != items.end()) {
-        report(name, version);
-        if (item->second.inaccessible) {
-            fprintf(stderr, "glibc bridge: unimplemented data object %.*s@%.*s at %p is mapped inaccessible\n", static_cast<int>(name.size()), name.data(), static_cast<int>(version.size()), version.data(), item->second.address);
-        }
-        if (item->second.addressFunction) {
-            return item->second.addressFunction();
-        }
-
-        return item->second.address;
+    const GlibcStub* stub = findGlibcStub(name, version);
+    if (stub == nullptr) {
+        return nullptr;
     }
-
-    return nullptr;
+    report(name, version);
+    if (stub->addressFunction) {
+        void* address = stub->addressFunction();
+        if (stub->objectSize) {
+            fprintf(stderr, "glibc bridge: unimplemented data object %.*s@%.*s at %p is mapped inaccessible\n", static_cast<int>(name.size()), name.data(), static_cast<int>(version.size()), version.data(), address);
+        }
+        return address;
+    }
+    return stub->address;
 }

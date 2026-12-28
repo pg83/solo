@@ -12,6 +12,10 @@ def quote(value: str) -> str:
     return json.dumps(value)
 
 
+def view(value: str) -> str:
+    return f"std::string_view({quote(value)}, {len(value.encode())})"
+
+
 def load(path: Path) -> dict:
     table = json.loads(path.read_text())
     source = table["source"]
@@ -51,7 +55,14 @@ def musl_header(table: dict) -> list[str]:
 
 
 def glibc_header(table: dict) -> list[str]:
-    symbols = table["symbols"]
+    # The bridge looks symbols up by binary search, so the table has to stay
+    # sorted by (name, version); repeated inventory rows collapse to one.
+    unique = {}
+
+    for symbol in sorted(table["symbols"], key=lambda symbol: (symbol["name"], symbol["version"])):
+        unique.setdefault((symbol["name"], symbol["version"]), symbol)
+
+    symbols = list(unique.values())
     lines = [
         f"// Generated from glibc_symbols.json ({table['source']}).",
         "",
@@ -59,15 +70,15 @@ def glibc_header(table: dict) -> list[str]:
     entries = []
 
     for index, symbol in enumerate(symbols):
-        name = quote(symbol["name"])
-        version = quote(symbol["version"])
+        name = view(symbol["name"])
+        version = view(symbol["version"])
         kind = symbol["kind"]
         size = symbol["size"] or 1
 
         if kind == "function":
             lines += [
                 f"    [[noreturn]] static void glibcFunctionStub{index}() noexcept {{",
-                f"        abortStub({name}, {version});",
+                f"        abortStub({quote(symbol['name'])}, {quote(symbol['version'])});",
                 "    }",
             ]
             entries.append(
@@ -76,7 +87,15 @@ def glibc_header(table: dict) -> list[str]:
         elif kind == "object":
             # No storage: the runtime maps the object inaccessible, so a read
             # faults at the use instead of yielding silent zeroes.
-            entries.append(f"        {{{name}, {version}, nullptr, nullptr, {size}}},")
+            lines += [
+                f"    static void* glibcObjectStubAddress{index}() noexcept {{",
+                f"        static void* address = inaccessibleObject({size});",
+                "        return address;",
+                "    }",
+            ]
+            entries.append(
+                f"        {{{name}, {version}, nullptr, glibcObjectStubAddress{index}, {size}}},"
+            )
         elif kind == "tls":
             # Per-thread storage served by ThreadTls, not by a thread_local:
             # the executable's own PT_TLS must stay empty for the static TLS
