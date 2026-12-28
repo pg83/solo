@@ -307,6 +307,9 @@ namespace {
         std::unique_ptr<ElfImage> wrapper;
 
         State state = State::Loading;
+        // Generation stamp of the searchScope walk that last queued the image;
+        // the walk marks its closure here instead of allocating a visited set.
+        mutable uint32_t searchStamp = 0;
         // How the image was requested, for the relocation phase: the dlopen
         // flags, and whether the kernel mapped the segments (an adopted
         // executable keeps the kernel's protections).
@@ -322,6 +325,7 @@ namespace {
         std::string_view symbolVersion(size_t symbolIndex) const noexcept;
         Definition findSymbol(const std::string_view& name, const std::string_view& version) noexcept;
         Definition matchSymbol(size_t index, const std::string_view& name, const std::string_view& version) noexcept;
+        bool symbolNameEquals(size_t offset, const std::string_view& name) const noexcept;
         void* tlsAddress(size_t offset) const;
         void applyRelativeRelocations();
         void protect();
@@ -415,6 +419,7 @@ namespace {
         void loadDependencies(LinkMap& image);
 
         static Definition searchScope(LinkMap& image, const std::string_view& name, const std::string_view& version, bool skipSelf, bool* glibcScope = nullptr);
+        static Definition searchScopeAllocating(LinkMap& image, const std::string_view& name, const std::string_view& version, bool* glibcScope);
         Definition resolveSymbol(LinkMap& image, size_t symbolIndex);
         void debugBinding(const LinkMap& image, const std::string_view& name, const char* provider) const;
         static void* materialize(Definition definition);
@@ -431,6 +436,12 @@ namespace {
         size_t tlsModuleCount_ = 0;
         std::string libraryDirectory_;
         LinkMap* requester_ = nullptr;
+        // searchScope's scratch state, reused across lookups: the queue and the
+        // NUL-terminated name exist only for the walk, the epoch stamps it.
+        uint32_t searchEpoch_ = 0;
+        bool searchActive_ = false;
+        std::vector<const Dependency*> searchQueue_;
+        std::string searchSymbol_;
         // Consumed by the next load(): it is loading the main guest
         // executable, not a shared object.
         bool loadingExecutable_ = false;
@@ -1168,6 +1179,71 @@ Definition Loader::searchScope(LinkMap& image, const std::string_view& name, con
         }
     }
 
+    auto& loader = instance();
+
+    // A lookup can arrive while another walk is on the stack (a resolver or an
+    // initializer probing the loader); the outer walk owns the scratch state.
+    if (loader.searchActive_) {
+        return searchScopeAllocating(image, name, version, glibcScope);
+    }
+    loader.searchActive_ = true;
+    struct ActiveGuard {
+        bool& flag;
+        ~ActiveGuard() { flag = false; }
+    } guard{loader.searchActive_};
+
+    auto epoch = ++loader.searchEpoch_;
+
+    if (!epoch) {
+        epoch = loader.searchEpoch_ = 1;
+        for (const auto& mapped : loader.images_) {
+            mapped->searchStamp = 0;
+        }
+    }
+
+    auto& queue = loader.searchQueue_;
+
+    queue.clear();
+    image.searchStamp = epoch;
+    auto enqueue = [&](const LinkMap& parent) {
+        if (glibcScope) {
+            *glibcScope |= parent.glibcAbi;
+        }
+        for (const auto& dependency : parent.dependencies) {
+            if (dependency.image && dependency.image->searchStamp == epoch) {
+                continue;
+            }
+            if (dependency.image) {
+                dependency.image->searchStamp = epoch;
+            }
+            queue.push_back(&dependency);
+        }
+    };
+
+    enqueue(image);
+    for (size_t next = 0; next < queue.size(); ++next) {
+        const auto* dependency = queue[next];
+
+        if (!dependency->image) {
+            loader.searchSymbol_.assign(name.data(), name.size());
+            if (auto* address = stub_dlsym(dependency->handle, loader.searchSymbol_.c_str()); address) {
+                return {reinterpret_cast<uintptr_t>(address), nullptr, nullptr};
+            }
+            // A failed internal probe must not replace the string returned
+            // by the caller's last dlerror().
+            ThreadTls::current()->clearDlError();
+            continue;
+        }
+        if (auto definition = dependency->image->findSymbol(name, version); definition) {
+            return definition;
+        }
+        enqueue(*dependency->image);
+    }
+
+    return {};
+}
+
+Definition Loader::searchScopeAllocating(LinkMap& image, const std::string_view& name, const std::string_view& version, bool* glibcScope) {
     std::unordered_set<LinkMap*> visited({&image});
     std::deque<const Dependency*> queue;
     auto enqueue = [&](const LinkMap& parent) {
@@ -2023,6 +2099,12 @@ static uint32_t gnuSymbolHash(const std::string_view& name) noexcept {
     return hash;
 }
 
+bool LinkMap::symbolNameEquals(size_t offset, const std::string_view& name) const noexcept {
+    auto available = stringsSize - offset;
+
+    return available > name.size() && strings[offset + name.size()] == '\0' && memcmp(strings + offset, name.data(), name.size()) == 0;
+}
+
 Definition LinkMap::matchSymbol(size_t index, const std::string_view& name, const std::string_view& version) noexcept {
     auto* symbol = &symbols[index];
     auto foundVersion = symbolVersion(index);
@@ -2030,7 +2112,7 @@ Definition LinkMap::matchSymbol(size_t index, const std::string_view& name, cons
     auto versionMatches = version.empty() ? !hidden : foundVersion == version;
     auto visibility = ELF64_ST_VISIBILITY(symbol->st_other);
 
-    if (symbol->st_name < stringsSize && std::string_view(strings + symbol->st_name) == name && symbol->st_shndx != SHN_UNDEF && versionMatches && visibility != STV_HIDDEN && visibility != STV_INTERNAL) {
+    if (symbol->st_name < stringsSize && symbolNameEquals(symbol->st_name, name) && symbol->st_shndx != SHN_UNDEF && versionMatches && visibility != STV_HIDDEN && visibility != STV_INTERNAL) {
         return {base + symbol->st_value, this, symbol};
     }
 
