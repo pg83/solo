@@ -382,6 +382,19 @@ namespace {
         void completeImage(LinkMap& image);
         void orderForRelocation(LinkMap& image, std::vector<LinkMap*>& order, std::unordered_set<const LinkMap*>& placed);
         void linkClosure();
+        void discardFailedClosure();
+        // Armed by a load: if it unwinds, the outermost load discards the
+        // images it mapped, leaving no stale entries or mappings behind.
+        struct FailedLoadRollback {
+            Loader& loader;
+            bool armed = true;
+            explicit FailedLoadRollback(Loader& l) : loader(l) {}
+            ~FailedLoadRollback() {
+                if (armed && loader.loadDepth_ == 1) {
+                    loader.discardFailedClosure();
+                }
+            }
+        };
         void runPendingInitializers();
 
         void* lookup(LinkMap& image, std::string_view name, std::string_view version);
@@ -746,6 +759,8 @@ LinkMap* Loader::load(const std::string_view& requestedPath, int flags, LinkMap*
     imagesByName_.emplace(image.path, &image);
     imagesByName_.emplace(std::string(requestedPath), &image);
     imagesByAddress_.emplace(image.mapStart, &image);
+    closure_.push_back(&image);
+    FailedLoadRollback rollback(*this);
 
     // ldd lists the objects an executable pulls in, never the executable
     // itself.
@@ -835,6 +850,7 @@ LinkMap* Loader::load(const std::string_view& requestedPath, int flags, LinkMap*
         linkClosure();
     }
 
+    rollback.armed = false;
     return imagePointer;
 }
 
@@ -917,6 +933,8 @@ LinkMap* Loader::adopt(const char* path, const Elf64_Phdr* headers, size_t count
     imagesByName_.emplace(image.path, &image);
     imagesByName_.emplace(std::string(path), &image);
     imagesByAddress_.emplace(image.mapStart, &image);
+    closure_.push_back(&image);
+    FailedLoadRollback rollback(*this);
 
     MarkFailed markFailed(image);
 
@@ -925,6 +943,7 @@ LinkMap* Loader::adopt(const char* path, const Elf64_Phdr* headers, size_t count
         linkClosure();
     }
 
+    rollback.armed = false;
     return imagePointer;
 }
 
@@ -960,7 +979,6 @@ void Loader::prepareImage(LinkMap& image, int flags, bool adopted) {
     // assembling.
     image.wrapper.reset(new LoadedElf(image));
     image.state = LinkMap::State::Mapped;
-    closure_.push_back(&image);
 }
 
 // The back half: relocations, protections, TLS seeding, and the initializer
@@ -1026,30 +1044,68 @@ void Loader::orderForRelocation(LinkMap& image, std::vector<LinkMap*>& order, st
 // queue this loop is walking. Then relocations, dependency-sorted, the
 // requested image last.
 void Loader::linkClosure() {
-    try {
-        for (size_t index = 0; index < closure_.size(); ++index) {
-            loadDependencies(*closure_[index]);
-        }
-
-        std::vector<LinkMap*> order;
-        std::unordered_set<const LinkMap*> placed;
-
-        order.reserve(closure_.size());
-        for (auto image = closure_.rbegin(); image != closure_.rend(); ++image) {
-            orderForRelocation(**image, order, placed);
-        }
-        for (auto* image : order) {
-            completeImage(*image);
-        }
-    } catch (...) {
-        for (auto* image : closure_) {
-            if (image->state == LinkMap::State::Mapped) {
-                image->state = LinkMap::State::Failed;
-            }
-        }
-        closure_.clear();
-        throw;
+    for (size_t index = 0; index < closure_.size(); ++index) {
+        loadDependencies(*closure_[index]);
     }
+
+    std::vector<LinkMap*> order;
+    std::unordered_set<const LinkMap*> placed;
+
+    order.reserve(closure_.size());
+    for (auto image = closure_.rbegin(); image != closure_.rend(); ++image) {
+        orderForRelocation(**image, order, placed);
+    }
+    for (auto* image : order) {
+        completeImage(*image);
+    }
+    closure_.clear();
+}
+
+// A failed load leaves nothing behind: the images mapped for it are unmapped
+// and forgotten, so a retry — the same plugin, or another one needing the
+// shared libraries that were mapped alongside it — starts clean instead of
+// tripping over stale entries. Images that already completed relocation stay
+// loaded (useful dependencies of the failed one). A discarded image's TLS
+// module slot (tlsModuleCount_) stays allocated: musl has no unregister, and
+// the slot is only a number until the next module is assigned.
+void Loader::discardFailedClosure() {
+    std::vector<LinkMap*> discarded;
+
+    for (auto* image : closure_) {
+        if (image->executable || image->state == LinkMap::State::Ready) {
+            continue;
+        }
+        discarded.push_back(image);
+    }
+    auto isDiscarded = [&](LinkMap* image) {
+        return std::find(discarded.begin(), discarded.end(), image) != discarded.end();
+    };
+    globalImages_.erase(std::remove_if(globalImages_.begin(), globalImages_.end(), isDiscarded), globalImages_.end());
+    pendingInitializers_.erase(std::remove_if(pendingInitializers_.begin(), pendingInitializers_.end(), isDiscarded), pendingInitializers_.end());
+    for (auto* image : discarded) {
+        if (image->callerThunkIndex >= 0 && static_cast<size_t>(image->callerThunkIndex) < callerImages_.size()
+            && callerImages_[static_cast<size_t>(image->callerThunkIndex)] == image) {
+            callerImages_[static_cast<size_t>(image->callerThunkIndex)] = nullptr;
+        }
+        imagesByAddress_.erase(image->mapStart);
+        image->wrapper.reset();
+        image->state = LinkMap::State::Failed;
+    }
+    for (auto it = imagesByName_.begin(); it != imagesByName_.end();) {
+        if (isDiscarded(it->second)) {
+            it = imagesByName_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto* image : discarded) {
+        if (image->mapStart && image->mapSize) {
+            munmap(reinterpret_cast<void*>(image->mapStart), image->mapSize);
+        }
+    }
+    images_.erase(std::remove_if(images_.begin(), images_.end(),
+        [&](const std::unique_ptr<LinkMap>& image) { return isDiscarded(image.get()); }),
+        images_.end());
     closure_.clear();
 }
 
